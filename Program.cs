@@ -13,7 +13,7 @@ internal static class Program
         string workspace = AppContext.BaseDirectory;
         for (DirectoryInfo? folder = new(workspace); folder != null; folder = folder.Parent)
         {
-            if (!File.Exists(Path.Combine(folder.FullName, "QcModelMaker.csproj"))) continue;
+            if (!File.Exists(Path.Combine(folder.FullName, "FreakToolsRendezvous.csproj"))) continue;
             workspace = folder.FullName;
             break;
         }

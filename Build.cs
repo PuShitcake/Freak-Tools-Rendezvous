@@ -6,7 +6,7 @@ using System.Text.RegularExpressions;
 
 namespace QcModelMaker;
 
-internal sealed record BuildResult(string Model, string Qc, string Log);
+internal sealed record BuildResult(string Model, string? Qc, string Log);
 
 internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, Action<string> report)
 {
@@ -24,13 +24,20 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
         return path;
     }
 
-    public async Task<BuildResult> Run(PlayerClass player, IReadOnlyList<Cosmetic> cosmetics, string path, CancellationToken cancellation)
+    public static string OutputPackageName(string path)
+    {
+        string? parent = Path.GetDirectoryName(path);
+        return string.IsNullOrEmpty(parent) ? Path.GetFileNameWithoutExtension(path) : Path.GetFileName(parent);
+    }
+
+    public async Task<BuildResult> Run(PlayerClass player, IReadOnlyList<Cosmetic> cosmetics, string path,
+        CancellationToken cancellation, bool keepQcFiles = true, bool exportMaterials = true)
     {
         path = ModelPath(path);
         string modelName = Path.GetFileNameWithoutExtension(path);
         string materialFolder = path.Contains('/') ? path[..(path.LastIndexOf('/') + 1)] : "";
         string progress = Path.Combine(workspace, "progress");
-        string output = Path.Combine(workspace, "output");
+        string output = Path.Combine(workspace, "output", OutputPackageName(path));
         Directory.CreateDirectory(progress);
         using var buildLock = new FileStream(Path.Combine(progress, "build.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
         string timestamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
@@ -39,6 +46,7 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
         Directory.CreateDirectory(stage);
         string logPath = Path.Combine(run, "build.log");
         using var log = new StreamWriter(logPath) { AutoFlush = true };
+        var qcArtifacts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         void Log(string message)
         {
             log.WriteLine(message);
@@ -56,13 +64,12 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
 
             var playerRig = mainMeshes[0].ReadRig();
             var materials = new MaterialStage(tf2, stage, output, materialFolder);
-            int skinCount = Math.Max(4, sourceQc.Skins.Count);
-            var rows = Enumerable.Range(0, skinCount).Select(_ => new List<string>()).ToArray();
+            var rows = Enumerable.Range(0, 4).Select(_ => new List<string>()).ToArray();
             var playerAliases = AddMaterials(new(playerSource, mainMeshes), true, materials, rows);
             foreach (var smd in mainMeshes) smd.ReplaceMaterials(playerAliases);
 
-            var bodies = new List<(string Name, string File)>();
-            var lods = new Dictionary<string, List<(float Range, string File)>>(StringComparer.OrdinalIgnoreCase);
+            var bodyGroups = new List<(string Name, string File)>();
+            var cosmeticMaterialFolders = new List<string>();
             var hiddenGroups = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var cosmetic in cosmetics)
@@ -76,43 +83,37 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
 
                 string prefix = $"item_{cosmetic.Id}";
                 var source = await Decompile(cosmetic.Model, prefix);
-                var meshes = source.Qc.Meshes.Where(mesh => mesh.Variant == 0 && mesh.File.Length > 0).ToArray();
-                if (meshes.Length == 0) throw new InvalidDataException($"{cosmetic.Name} has no visible meshes in its default style.");
-                var replacements = source.Qc.LodMeshes().Where(lod => meshes.Any(mesh => mesh.File == lod.From)).ToArray();
-                var geometry = meshes.Select(mesh => mesh.File).Concat(replacements.Select(lod => lod.To))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToDictionary(file => file, file => new Smd(Path.Combine(source.Qc.Folder, file)), StringComparer.OrdinalIgnoreCase);
-                var aliases = AddMaterials(new(source, geometry.Values.ToList(),
-                    cosmetic.Red ?? 0, cosmetic.Blue ?? 1), false, materials, rows);
+                cosmeticMaterialFolders.AddRange(source.Qc.MaterialFolders);
+                var meshes = source.Qc.Meshes.Where(mesh => mesh.Variant == 0 && mesh.File.Length > 0)
+                    .Select(mesh => new Smd(Path.Combine(source.Qc.Folder, mesh.File))).ToList();
+                if (meshes.Count == 0) throw new InvalidDataException($"{cosmetic.Name} has no visible meshes in its default style.");
+                var aliases = AddMaterials(new(source, meshes, cosmetic.Red ?? 0, cosmetic.Blue ?? 1), false, materials, rows);
 
-                for (int index = 0; index < meshes.Length; index++)
+                for (int index = 0; index < meshes.Count; index++)
                 {
                     string name = $"{prefix}_{index + 1}";
                     string file = name + ".smd";
-                    geometry[meshes[index].File].Rebind(Path.Combine(sourceQc.Folder, file), playerRig, prefix, aliases);
-                    bodies.Add((name, file));
-                    var levels = new List<(float Range, string File)>();
-                    foreach (var replacement in replacements.Where(lod => lod.From == meshes[index].File).OrderBy(lod => lod.Range))
-                    {
-                        string lod = $"{name}_lod{levels.Count + 1}.smd";
-                        geometry[replacement.To].Rebind(Path.Combine(sourceQc.Folder, lod), playerRig, prefix, aliases);
-                        levels.Add((replacement.Range, lod));
-                    }
-                    if (levels.Count > 0) lods.Add(file, levels);
+                    meshes[index].Rebind(Path.Combine(sourceQc.Folder, file), playerRig, prefix, aliases);
+                    bodyGroups.Add((name, file));
                 }
             }
 
             string qcFile = Path.Combine(sourceQc.Folder, modelName + ".qc");
             // Keep the source QC inspectable even if the requested filename matches it.
-            if (File.Exists(qcFile)) File.Copy(qcFile, qcFile + ".source");
+            if (File.Exists(qcFile))
+            {
+                string original = qcFile + ".source";
+                File.Copy(qcFile, original);
+                qcArtifacts.Add(original);
+            }
+            qcArtifacts.Add(qcFile);
             var physicsMaterials = sourceQc.CollisionMeshFiles()
                 .SelectMany(file => new Smd(Path.Combine(sourceQc.Folder, file)).Materials())
                 .Select(Qc.MaterialName).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-            FitMaterials(rows, physicsMaterials, Log);
-            materials.Write(rows.SelectMany(row => row));
-            string skinTable = "$texturegroup \"skinfamilies\"\n{\n" +
-                string.Join('\n', rows.Select(row => "\t{ " + string.Join(' ', row.Select(name => $"\"{name}\"")) + " }")) + "\n}";
-            File.WriteAllText(qcFile, sourceQc.Rewrite(path, materialFolder, skinTable, playerAliases, hiddenGroups, bodies, lods));
+            CheckMaterialLimit(rows, physicsMaterials);
+            if (exportMaterials) materials.Write(rows.SelectMany(row => row), Log, cancellation);
+            File.WriteAllText(qcFile, sourceQc.Rewrite(path, materialFolder, cosmeticMaterialFolders, rows,
+                playerAliases, hiddenGroups, bodyGroups));
 
             cancellation.ThrowIfCancellationRequested();
             string stageModel = Path.Combine(stage, "models", path);
@@ -126,9 +127,14 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
 
             cancellation.ThrowIfCancellationRequested();
             Publish(stage, output, run);
+            if (!keepQcFiles)
+            {
+                Log("Cleaning up QC files for this build.");
+                DeleteQcFiles(qcArtifacts, Log);
+            }
             string result = Path.GetFullPath(Path.Combine(output, "models", path));
             Log($"Done: {result}");
-            return new(result, qcFile, logPath);
+            return new(result, File.Exists(qcFile) ? qcFile : null, logPath);
         }
         catch (Exception error)
         {
@@ -147,35 +153,34 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
             var qcFiles = Directory.GetFiles(sourceDirectory, "*.qc");
             if (exit != 0 || qcFiles.Length != 1)
                 throw new InvalidOperationException($"Crowbar did not produce a QC for {model} (exit {exit}).");
+            if (!keepQcFiles)
+            {
+                var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                qcArtifacts.UnionWith(Directory.EnumerateFiles(sourceDirectory, "*", options).Where(file =>
+                    file.EndsWith(".qc", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".qci", StringComparison.OrdinalIgnoreCase)));
+            }
             return new(model, new Qc(qcFiles[0]));
         }
     }
 
-    private static void FitMaterials(List<string>[] rows, string[] physicsMaterials, Action<string> log)
+    private static void DeleteQcFiles(IEnumerable<string> files, Action<string> log)
+    {
+        foreach (string file in files)
+        {
+            try { File.Delete(file); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                log($"Could not remove QC file '{file}': {error.Message}");
+            }
+        }
+    }
+
+    private static void CheckMaterialLimit(IEnumerable<List<string>> rows, string[] physicsMaterials)
     {
         // StudioMDL also registers material names from the collision mesh.
-        int Count(IEnumerable<List<string>> skins) => skins.SelectMany(row => row).Concat(physicsMaterials)
-            .Distinct(StringComparer.OrdinalIgnoreCase).Count();
-        int required = Count(rows.Take(4));
+        int required = rows.SelectMany(row => row).Concat(physicsMaterials).Distinct(StringComparer.OrdinalIgnoreCase).Count();
         if (required > MaterialLimit)
             throw new InvalidOperationException($"RED, BLU and Über require {required} materials. TF2 supports {MaterialLimit} per model. Select fewer cosmetics.");
-        if (Count(rows) <= MaterialLimit) return;
-
-        // Stock player models end with the four Halloween zombie variants.
-        if (rows.Length >= 8)
-        {
-            Array.Copy(rows, 0, rows, rows.Length - 4, 4);
-            log("Using the regular RED, BLU and Über materials in the optional zombie skins to stay within TF2's material limit.");
-        }
-        if (Count(rows) <= MaterialLimit) return;
-
-        // Spy's disguise mask variants occur in RED and BLU pairs between the standard and zombie skins.
-        for (int skin = 4; skin + 1 < rows.Length - 4 && Count(rows) > MaterialLimit; skin += 2)
-        {
-            rows[skin] = rows[0];
-            rows[skin + 1] = rows[1];
-        }
-        log("Using the default team materials for disguise skin variants that exceed TF2's material limit.");
     }
 
     private static Dictionary<string, string> AddMaterials(SkinPart part, bool player,
@@ -193,27 +198,52 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
             string key = Qc.MaterialName(reference);
             if (aliases.ContainsKey(key)) continue;
             int column = columns.GetValueOrDefault(key, -1);
-            string Skin(int index) => index >= 0 && index < qc.Skins.Count && column >= 0 && column < qc.Skins[index].Length
-                ? qc.Skins[index][column] : reference;
+            string? Skin(int index) => index >= 0 && index < qc.Skins.Count && column >= 0 && column < qc.Skins[index].Length
+                ? qc.Skins[index][column] : null;
             string Export(string material) => stage.Add(material, qc.MaterialFolders, part.Source.Model);
 
+            string redMaterial = Skin(part.Red) ?? reference;
+            string blueMaterial = Skin(part.Blue) ?? reference;
             string original = Export(reference);
-            string red = Export(Skin(part.Red));
-            string blue = Export(Skin(part.Blue));
+            string red = Export(redMaterial);
+            string blue = Export(blueMaterial);
             aliases.Add(key, original);
             // The first QC row is the mesh-material mapping. Most stock wearables use RED as the default.
             if (!player && !red.Equals(original, StringComparison.OrdinalIgnoreCase))
                 aliases[key] = red;
             if (rows[0].Contains(red, StringComparer.OrdinalIgnoreCase)) continue;
+            var otherSkins = qc.Skins.Where(row => column >= 0 && column < row.Length).Select(row => row[column])
+                .Where(material => !material.Equals(redMaterial, StringComparison.OrdinalIgnoreCase) &&
+                    !material.Equals(blueMaterial, StringComparison.OrdinalIgnoreCase));
+            string Uber(bool redTeam)
+            {
+                string fallback = redTeam ? "invulnfx_red" : "invulnfx_blue";
+                string? material = player ? Skin(redTeam ? 2 : 3) : FindCosmeticUber(otherSkins, redTeam);
+                return string.IsNullOrWhiteSpace(material) ? fallback : stage.Add(material, qc.MaterialFolders, part.Source.Model, fallback);
+            }
+
             rows[0].Add(red);
             rows[1].Add(blue);
-            rows[2].Add("invulnfx_red");
-            rows[3].Add("invulnfx_blue");
-            for (int index = 4; index < rows.Count; index++)
-                rows[index].Add(player ? Export(Skin(index)) : index % 2 == 0 ? red : blue);
+            rows[2].Add(Uber(true));
+            rows[3].Add(Uber(false));
         }
         if (rows[0].Count == 0) throw new InvalidDataException("No mesh materials were found.");
         return aliases;
+    }
+
+    private static string? FindCosmeticUber(IEnumerable<string> materials, bool redTeam)
+    {
+        string? shared = null;
+        foreach (string material in materials)
+        {
+            var words = Qc.MaterialName(material).ToLowerInvariant().Split(['_', '-'], StringSplitOptions.RemoveEmptyEntries);
+            if (words.Contains("zombie") || !words.Any(word => word is "invun" or "invuln" or "invulnfx" or "uber")) continue;
+            bool red = words.Contains("red");
+            bool blue = words.Contains("blue") || words.Contains("blu");
+            if (redTeam ? red : blue) return material;
+            if (!red && !blue) shared ??= material;
+        }
+        return shared;
     }
 
     private void WriteGameInfo(string stage)
@@ -324,48 +354,127 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
 internal sealed class MaterialStage(Tf2 tf2, string stage, string output, string materialFolder)
 {
     private readonly Dictionary<string, string> aliases = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string?> pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, string> pending = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> exported = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly char[] InvalidPathCharacters = Path.GetInvalidFileNameChars();
 
-    public string Add(string reference, IEnumerable<string> folders, string model)
+    public string Add(string reference, IEnumerable<string> folders, string model, string? fallback = null)
     {
         string name = Qc.MaterialName(reference);
         if (name.Equals("invulnfx_red", StringComparison.OrdinalIgnoreCase)) return "invulnfx_red";
         if (name.Equals("invulnfx_blue", StringComparison.OrdinalIgnoreCase)) return "invulnfx_blue";
-        string path = tf2.FindMaterial(reference, folders, model)
-            ?? throw new FileNotFoundException($"Could not find the material '{reference}' for {model}.");
+        string? path = tf2.FindMaterial(reference, folders, model)?.ToLowerInvariant();
+        if (path == null) return fallback ?? throw new FileNotFoundException($"Could not find the material '{reference}' for {model}.");
         if (aliases.TryGetValue(path, out string? alias)) return alias;
 
-        string contents = $"\"Patch\"\n{{\n\t\"include\" \"{path}\"\n}}\n";
-        string relative = Relative(name);
+        string contents = Patch(path);
         if (Conflicts(name))
         {
             string id = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path.ToLowerInvariant())))[..12];
             string unique = name + "_" + id;
             name = unique;
             for (int suffix = 2; Conflicts(name); suffix++) name = unique + "_" + suffix;
-            relative = Relative(name);
         }
-        pending.Add(name, relative.Equals(path, StringComparison.OrdinalIgnoreCase) ? null : contents);
+        pending.Add(name, path);
         aliases.Add(path, name);
         return name;
 
         bool Conflicts(string candidate)
         {
-            string file = Path.Combine(output, Relative(candidate));
-            return pending.ContainsKey(candidate) || (File.Exists(file) && File.ReadAllText(file) != contents);
+            string relative = Relative(candidate);
+            string file = Path.Combine(output, relative);
+            return pending.ContainsKey(candidate) || (!relative.Equals(path, StringComparison.OrdinalIgnoreCase) &&
+                (tf2.HasMaterial(relative) || (File.Exists(file) && File.ReadAllText(file) != contents)));
         }
     }
 
-    public void Write(IEnumerable<string> materials)
+    public void Write(IEnumerable<string> materials, Action<string> log, CancellationToken cancellation)
     {
+        log("Collecting material and texture files.");
         foreach (string name in materials.Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            if (!pending.TryGetValue(name, out string? contents) || contents == null) continue;
-            string destination = Path.Combine(stage, Relative(name));
-            Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-            File.WriteAllText(destination, contents);
+            string source = pending.GetValueOrDefault(name) ?? $"materials/models/effects/{name}.vmt";
+            if (!ExportAsset(source, log, cancellation))
+                throw new FileNotFoundException($"Could not export the material '{source}'.");
+            if (!pending.ContainsKey(name)) continue;
+
+            string relative = Relative(name);
+            if (relative.Equals(source, StringComparison.OrdinalIgnoreCase) || File.Exists(Path.Combine(output, relative))) continue;
+            StageFile(relative, Encoding.UTF8.GetBytes(Patch(source)));
         }
     }
 
+    private bool ExportAsset(string path, Action<string> log, CancellationToken cancellation)
+    {
+        cancellation.ThrowIfCancellationRequested();
+        if (exported.Contains(path)) return true;
+
+        bool isMaterial = path.EndsWith(".vmt", StringComparison.OrdinalIgnoreCase);
+        string existing = Path.Combine(output, path);
+        bool keepExisting = File.Exists(existing);
+        if (keepExisting && !isMaterial)
+        {
+            exported.Add(path);
+            return true;
+        }
+
+        byte[]? contents = keepExisting ? File.ReadAllBytes(existing) : tf2.ReadMaterialAsset(path);
+        if (contents == null) return false;
+        exported.Add(path);
+        if (!keepExisting) StageFile(path, contents);
+        if (!isMaterial) return true;
+
+        List<Token> tokens;
+        try { tokens = ValveText.Read(Encoding.UTF8.GetString(contents)); }
+        catch (InvalidDataException error)
+        {
+            log($"Could not read texture references from '{path}': {error.Message}");
+            return true;
+        }
+
+        for (int index = 0; index < tokens.Count; index++)
+        {
+            string value = tokens[index].Value;
+            if ((value.Equals("include", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("#base", StringComparison.OrdinalIgnoreCase) ||
+                value.Equals("#include", StringComparison.OrdinalIgnoreCase)) && index + 1 < tokens.Count)
+            {
+                string reference = tokens[++index].Value;
+                string folder = path[..path.LastIndexOf('/')];
+                bool relativeFirst = value.StartsWith('#');
+                string? primary = AssetPath(reference, ".vmt", relativeFirst ? folder : "materials");
+                string? fallback = AssetPath(reference, ".vmt", relativeFirst ? "materials" : folder);
+                bool resolved = primary != null && ExportAsset(primary, log, cancellation);
+                if (!resolved && (fallback == null || fallback == primary || !ExportAsset(fallback, log, cancellation)))
+                    log($"Could not find the included material '{reference}' used by '{path}'.");
+                continue;
+            }
+
+            // VMTs can reference detail, normal, warp and other textures under any shader parameter name.
+            if (AssetPath(value, ".vtf", "materials") is { } texture)
+                ExportAsset(texture, log, cancellation);
+        }
+        return true;
+    }
+
+    private void StageFile(string relative, byte[] contents)
+    {
+        string destination = Path.Combine(stage, relative);
+        Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+        File.WriteAllBytes(destination, contents);
+    }
+
+    private static string? AssetPath(string reference, string extension, string folder)
+    {
+        string value = reference.Trim().Replace('\\', '/').TrimStart('/');
+        if (value.Length == 0 || value[0] is '$' or '#' or '%' or '[') return null;
+        if (value.Split('/').Any(segment => segment.IndexOfAny(InvalidPathCharacters) >= 0 ||
+            segment.EndsWith(' ') || (segment.EndsWith('.') && segment is not ("." or "..")))) return null;
+        if (!value.EndsWith(extension, StringComparison.OrdinalIgnoreCase)) value += extension;
+        if (!value.StartsWith("materials/", StringComparison.OrdinalIgnoreCase)) value = folder + "/" + value;
+        return Tf2.VirtualPath(value)?.ToLowerInvariant();
+    }
+
+    private static string Patch(string path) => $"\"Patch\"\n{{\n\t\"include\" \"{path}\"\n}}\n";
     private string Relative(string name) => $"materials/{materialFolder}{name}.vmt";
 }

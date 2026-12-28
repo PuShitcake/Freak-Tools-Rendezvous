@@ -1,6 +1,3 @@
-using System.Globalization;
-using System.Text;
-
 namespace QcModelMaker;
 
 internal sealed class Qc
@@ -107,37 +104,42 @@ internal sealed class Qc
     }
 
     public IEnumerable<string> BaseMeshFiles() => Meshes.Select(mesh => mesh.File).Where(file => file.Length != 0)
-        .Concat(Command("$lod").Concat(Command("$shadowlod")).SelectMany(LodReplacements).Select(replacement => replacement.To))
         .Distinct(StringComparer.OrdinalIgnoreCase);
 
     public IEnumerable<string> CollisionMeshFiles() => Command("$collisionmodel").Concat(Command("$collisionjoints"))
         .Select(command => tokens[command.Index + 1].Value).Distinct(StringComparer.OrdinalIgnoreCase);
 
-    public IEnumerable<(float Range, string From, string To)> LodMeshes()
-    {
-        foreach (var lod in Command("$lod"))
-        {
-            if (!float.TryParse(tokens[lod.Index + 1].Value, CultureInfo.InvariantCulture, out float range)) continue;
-            foreach (var (from, to) in LodReplacements(lod)) yield return (range, from, to);
-        }
-    }
-
-    private IEnumerable<(string From, string To)> LodReplacements(Directive lod)
-    {
-        for (int index = lod.Open + 1; index + 2 < lod.Close; index++)
-            if (tokens[index].Is("replacemodel")) yield return (tokens[index + 1].Value, tokens[index + 2].Value);
-    }
-
     private IEnumerable<Directive> Command(string name) => commands.GetValueOrDefault(name) ?? [];
 
-    public string Rewrite(string target, string materialDirectory, string skins, Dictionary<string, string> aliases,
-        Dictionary<string, int> hiddenGroups, List<(string Name, string File)> bodies,
-        Dictionary<string, List<(float Range, string File)>> cosmeticLods)
+    public string Rewrite(string target, string materialDirectory, IEnumerable<string> cosmeticMaterialFolders,
+        IEnumerable<List<string>> skins, Dictionary<string, string> aliases, Dictionary<string, int> hiddenGroups,
+        List<(string Name, string File)> bodyGroups)
     {
+        int firstLineFeed = text.IndexOf('\n');
+        string lineBreak = firstLineFeed > 0 && text[firstLineFeed - 1] == '\r' ? "\r\n" : "\n";
         var edits = new List<(int, int, string)>();
-        foreach (string command in new[] { "$modelname", "$cdmaterials", "$texturegroup" })
-            foreach (var directive in Command(command))
-                edits.Add((tokens[directive.Index].Start, tokens[directive.End].End, ""));
+
+        var modelNames = Command("$modelname");
+        foreach (var modelName in modelNames)
+        {
+            var path = tokens[modelName.Index + 1];
+            edits.Add((path.Start, path.End, $"\"{target}\""));
+        }
+        if (!modelNames.Any()) edits.Add((0, 0, $"$modelname \"{target}\"{lineBreak}{lineBreak}"));
+
+        foreach (var lod in Command("$lod").Concat(Command("$shadowlod")))
+            edits.Add((tokens[lod.Index].Start, tokens[lod.End].End, ""));
+
+        void AppendAfter(Directive directive, string addition)
+        {
+            int end = tokens[directive.End].End;
+            int nextLine = text.IndexOf('\n', end);
+            int lineEnd = nextLine < 0 ? text.Length : nextLine;
+            if (lineEnd > 0 && text[lineEnd - 1] == '\r') lineEnd--;
+            bool anotherDirectiveOnLine = directive.End + 1 < tokens.Count && tokens[directive.End + 1].Start < lineEnd;
+            int position = anotherDirectiveOnLine ? end : lineEnd;
+            edits.Add((position, position, lineBreak + addition + (anotherDirectiveOnLine ? lineBreak : "")));
+        }
 
         foreach (var group in Command("$bodygroup").Where(group => group.Open >= 0))
         {
@@ -147,8 +149,8 @@ internal sealed class Qc
             if (variant >= meshes.Count) continue;
             var order = meshes.ToList();
             (order[0], order[variant]) = (order[variant], order[0]);
-            string body = string.Join('\n', order.Select(mesh => mesh.File.Length == 0 ? "\tblank" : $"\tstudio \"{mesh.File}\""));
-            edits.Add((tokens[group.Open].End, tokens[group.Close].Start, "\n" + body + "\n"));
+            string body = string.Join(lineBreak, order.Select(mesh => mesh.File.Length == 0 ? "\tblank" : $"\tstudio \"{mesh.File}\""));
+            edits.Add((tokens[group.Open].End, tokens[group.Close].Start, lineBreak + body + lineBreak));
         }
 
         void Rename(int index)
@@ -162,43 +164,57 @@ internal sealed class Qc
             for (int index = model.Open + 1; index + 6 < model.Close; index++)
                 if (tokens[index].Is("eyeball")) Rename(index + 6);
 
-        // Attach each cosmetic LOD to the nearest matching player LOD threshold.
-        foreach (var lod in Command("$lod").Concat(Command("$shadowlod")).Where(lod => lod.Open >= 0))
+        var lastMesh = Command("$model").Concat(Command("$body")).Concat(Command("$bodygroup")).MaxBy(directive => directive.Index);
+        if (lastMesh != null && bodyGroups.Count > 0)
         {
-            for (int index = lod.Open + 1; index + 2 < lod.Close; index++)
-            {
-                if (!tokens[index].Is("replacematerial")) continue;
-                Rename(index + 1);
-                Rename(index + 2);
-            }
-            if (tokens[lod.Index].Is("$shadowlod")) continue;
-            if (!float.TryParse(tokens[lod.Index + 1].Value, CultureInfo.InvariantCulture, out float range)) continue;
-            var replacements = new StringBuilder();
-            foreach (var (file, levels) in cosmeticLods)
-            {
-                string? candidate = levels.LastOrDefault(level => level.Range <= range).File;
-                if (candidate == null) continue;
-                replacements.AppendLine($"\treplacemodel \"{file}\" \"{candidate}\"");
-            }
-            if (replacements.Length > 0) edits.Add((tokens[lod.Close].Start, tokens[lod.Close].Start, replacements.ToString()));
+            var blocks = bodyGroups.Select(group => string.Join(lineBreak,
+                $"$bodygroup \"{group.Name}\"", "{", $"\tstudio \"{group.File}\"", "}"));
+            AppendAfter(lastMesh, lineBreak + string.Join(lineBreak + lineBreak, blocks));
         }
 
-        string remaining = ValveText.Rewrite(text, edits).Trim();
-        var header = new StringBuilder()
-            .AppendLine($"$modelname \"{target}\"")
-            .AppendLine()
-            .AppendLine($"$cdmaterials \"{materialDirectory}\"")
-            .AppendLine("$cdmaterials \"models/effects/\"")
-            .AppendLine()
-            .AppendLine(skins)
-            .AppendLine();
-        // Meshes must be declared after any axis and origin options but before the first LOD.
-        string bodyCommands = string.Join(Environment.NewLine, bodies.Select(body => $"$body \"{body.Name}\" \"{body.File}\""));
-        if (bodyCommands.Length == 0) return header.Append(remaining).AppendLine().ToString();
-        int lodIndex = remaining.IndexOf("\n$lod ", StringComparison.OrdinalIgnoreCase);
-        if (lodIndex < 0) lodIndex = remaining.IndexOf("\n$sequence ", StringComparison.OrdinalIgnoreCase);
-        if (lodIndex < 0) lodIndex = remaining.Length;
-        return header.Append(remaining.AsSpan(0, lodIndex)).AppendLine().AppendLine()
-            .AppendLine(bodyCommands).Append(remaining.AsSpan(lodIndex)).AppendLine().ToString();
+        static string NormalizeFolder(string path)
+        {
+            string normalized = string.Join('/', path.Replace('\\', '/').Split('/', StringSplitOptions.RemoveEmptyEntries));
+            return normalized.Length == 0 ? "" : normalized + "/";
+        }
+
+        var existingFolders = new HashSet<string>(MaterialFolders.Select(NormalizeFolder), StringComparer.OrdinalIgnoreCase);
+        var extraFolders = cosmeticMaterialFolders.Select(NormalizeFolder).Where(folder => folder.Length > 0);
+        var additions = new[] { NormalizeFolder(materialDirectory), "models/effects/" }.Concat(extraFolders)
+            .Where(existingFolders.Add).Select(folder => $"$cdmaterials \"{folder}\"").ToList();
+
+        string rows = string.Join(lineBreak, skins.Select(row =>
+            "\t{ " + string.Join(' ', row.Select(material => $"\"{material}\"")) + " }"));
+        var textureGroup = Command("$texturegroup").FirstOrDefault(group => group.Open >= 0);
+        if (textureGroup != null)
+        {
+            edits.Add((tokens[textureGroup.Open].End, tokens[textureGroup.Close].Start, lineBreak + rows + lineBreak));
+        }
+        else
+        {
+            if (additions.Count > 0) additions.Add("");
+            additions.AddRange(["$texturegroup \"skinfamilies\"", "{", rows, "}"]);
+        }
+
+        if (additions.Count > 0)
+        {
+            string block = string.Join(lineBreak, additions);
+            var lastMaterial = Command("$cdmaterials").LastOrDefault();
+            if (lastMaterial != null)
+            {
+                AppendAfter(lastMaterial, block);
+            }
+            else if (textureGroup != null)
+            {
+                int position = tokens[textureGroup.Index].Start;
+                edits.Add((position, position, block + lineBreak + lineBreak));
+            }
+            else if (lastMesh != null)
+            {
+                AppendAfter(lastMesh, lineBreak + block);
+            }
+        }
+
+        return ValveText.Rewrite(text, edits);
     }
 }

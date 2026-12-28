@@ -34,6 +34,14 @@ internal sealed partial class MainForm : Form
     };
     private readonly Button locate = ButtonFor("Browse TF2");
     private readonly Button clear = ButtonFor("Clear selection");
+    private readonly CheckBox keepQc = new()
+    {
+        Text = "Keep QC files", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left
+    };
+    private readonly CheckBox exportMaterials = new()
+    {
+        Text = "Export materials", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left
+    };
     private readonly Button build = ButtonFor("Build model", true);
     private readonly Button cancel = ButtonFor("Cancel");
     private readonly Button showOutput = ButtonFor("Open output");
@@ -114,27 +122,30 @@ internal sealed partial class MainForm : Form
         left.Controls.Add(selectionBar, 0, 5);
         panes.Controls.Add(left, 0, 0);
 
-        var right = Table(1, 7, new Padding(15));
+        var right = Table(1, 8, new Padding(15));
         right.Margin = new Padding(8, 0, 0, 0);
         right.BackColor = Color.White;
-        foreach (int height in new[] { 23, 32, 27, 49, 25 }) right.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
+        foreach (int height in new[] { 23, 32, 27, 30, 49, 25 }) right.RowStyles.Add(new RowStyle(SizeType.Absolute, height));
         right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         right.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
         right.Controls.Add(LabelFor("Model path", 10, Ink, FontStyle.Bold), 0, 0);
         right.Controls.Add(target, 0, 1);
         destination.AutoEllipsis = true;
         right.Controls.Add(destination, 0, 2);
+        var outputOptions = new FlowLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, WrapContents = false };
+        outputOptions.Controls.AddRange([keepQc, exportMaterials]);
+        right.Controls.Add(outputOptions, 0, 3);
         var controls = Bar(build, cancel);
-        right.Controls.Add(controls, 0, 3);
-        right.Controls.Add(LabelFor("Build log", 10, Ink, FontStyle.Bold), 0, 4);
-        right.Controls.Add(log, 0, 5);
+        right.Controls.Add(controls, 0, 4);
+        right.Controls.Add(LabelFor("Build log", 10, Ink, FontStyle.Bold), 0, 5);
+        right.Controls.Add(log, 0, 6);
         var footer = Table(2, 1, Padding.Empty);
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         status.AutoEllipsis = true;
         footer.Controls.Add(status, 0, 0);
         footer.Controls.Add(Bar(showProgress, showOutput), 1, 0);
-        right.Controls.Add(footer, 0, 6);
+        right.Controls.Add(footer, 0, 7);
         panes.Controls.Add(right, 1, 0);
 
         foreach (PlayerClass item in Tf2.Classes)
@@ -161,7 +172,7 @@ internal sealed partial class MainForm : Form
         clear.Click += (_, _) => { Selected.Clear(); RefreshCosmetics(); };
         build.Click += async (_, _) => await Build();
         cancel.Click += (_, _) => { cancel.Enabled = false; activeBuild?.Cancel(); };
-        showOutput.Click += (_, _) => OpenFolder("output");
+        showOutput.Click += (_, _) => OpenOutput();
         showProgress.Click += (_, _) => OpenFolder("progress");
         Shown += async (_, _) => await LoadGame(null);
         FormClosing += (_, e) =>
@@ -250,13 +261,15 @@ internal sealed partial class MainForm : Form
         search.Enabled = picks.Enabled = ready && tf2 != null;
         clear.Enabled = ready && Selected.Count > 0;
         target.Enabled = ready;
+        keepQc.Enabled = exportMaterials.Enabled = ready;
         cancel.Enabled = activeBuild != null;
         showOutput.Enabled = Directory.Exists(Path.Combine(workspace, "output"));
         showProgress.Enabled = Directory.Exists(Path.Combine(workspace, "progress"));
         pickedCount.Text = $"{Selected.Count} selected · {picks.Items.Count} shown";
         try
         {
-            destination.Text = "output/models/" + ModelBuild.ModelPath(target.Text);
+            string path = ModelBuild.ModelPath(target.Text);
+            destination.Text = $"output/{ModelBuild.OutputPackageName(path)}/models/{path}";
             build.Enabled = ready && tf2 != null;
         }
         catch (ArgumentException error)
@@ -273,6 +286,8 @@ internal sealed partial class MainForm : Form
         var selection = CurrentPlayer;
         var cosmetics = game.Catalog[selection.Key].Where(item => Selected.Contains(item.Id)).ToList();
         string path = ModelBuild.ModelPath(target.Text);
+        bool keepQcFiles = keepQc.Checked;
+        bool includeMaterials = exportMaterials.Checked;
         using var cancellation = new CancellationTokenSource();
         activeBuild = cancellation;
         log.Clear();
@@ -289,7 +304,8 @@ internal sealed partial class MainForm : Form
             await Task.Run(async () =>
             {
                 string tool = await Crowbar.Get(workspace, Report, cancellation.Token);
-                return await new ModelBuild(game, workspace, tool, Report).Run(selection, cosmetics, path, cancellation.Token);
+                return await new ModelBuild(game, workspace, tool, Report)
+                    .Run(selection, cosmetics, path, cancellation.Token, keepQcFiles, includeMaterials);
             }, cancellation.Token);
             status.Text = "Build complete";
         }
@@ -304,6 +320,19 @@ internal sealed partial class MainForm : Form
             activeBuild = null;
             UpdateControls();
         }
+    }
+
+    private void OpenOutput()
+    {
+        string folder = "output";
+        try
+        {
+            string path = ModelBuild.ModelPath(target.Text);
+            string package = Path.Combine(folder, ModelBuild.OutputPackageName(path));
+            if (Directory.Exists(Path.Combine(workspace, package))) folder = package;
+        }
+        catch (ArgumentException) { }
+        OpenFolder(folder);
     }
 
     private void OpenFolder(string name)

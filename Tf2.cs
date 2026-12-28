@@ -30,6 +30,7 @@ internal sealed class Tf2
     ];
 
     private readonly Vpk misc;
+    private readonly Lazy<Vpk[]> materialArchives;
     private readonly Dictionary<string, string[]> materials;
     public string Root { get; }
     public string Game => Path.Combine(Root, "tf");
@@ -61,6 +62,12 @@ internal sealed class Tf2
         if (!File.Exists(Compiler))
             throw new FileNotFoundException("Choose the Team Fortress 2 folder that contains bin/studiomdl.exe.", Compiler);
         misc = new Vpk(Path.Combine(Game, "tf2_misc_dir.vpk"));
+        materialArchives = new Lazy<Vpk[]>(() => new[]
+        {
+            Path.Combine(Game, "tf2_textures_dir.vpk"),
+            Path.Combine(Root, "hl2", "hl2_textures_dir.vpk"),
+            Path.Combine(Root, "hl2", "hl2_misc_dir.vpk")
+        }.Where(File.Exists).Select(path => new Vpk(path)).ToArray());
         materials = misc.Names.Where(name => name.EndsWith(".vmt", StringComparison.OrdinalIgnoreCase))
             .GroupBy(name => Path.GetFileName(name), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
@@ -193,12 +200,23 @@ internal sealed class Tf2
             .ThenBy(path => path, StringComparer.OrdinalIgnoreCase).First();
     }
 
-    private bool HasMaterial(string path) => misc.Has(path) || File.Exists(Path.Combine(Game, path));
+    public bool HasMaterial(string path) => misc.Has(path) || File.Exists(Path.Combine(Game, path));
+
+    public byte[]? ReadMaterialAsset(string path)
+    {
+        string loose = Path.Combine(Game, path);
+        if (File.Exists(loose)) return File.ReadAllBytes(loose);
+        if (misc.Has(path)) return misc.Read(path);
+        foreach (var archive in materialArchives.Value)
+            if (archive.Has(path)) return archive.Read(path);
+        loose = Path.Combine(Root, "hl2", path);
+        return File.Exists(loose) ? File.ReadAllBytes(loose) : null;
+    }
 
     private static int CommonPrefix(string left, string right) => left.Split('/').Zip(right.Split('/'))
         .TakeWhile(pair => pair.First.Equals(pair.Second, StringComparison.OrdinalIgnoreCase)).Count();
 
-    private static string? VirtualPath(string path)
+    internal static string? VirtualPath(string path)
     {
         var segments = new List<string>();
         foreach (string segment in path.Split('/', StringSplitOptions.RemoveEmptyEntries))

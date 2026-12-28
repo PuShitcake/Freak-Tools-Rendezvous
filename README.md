@@ -5,6 +5,16 @@ I was too lazy to write the download section and do the rest by hand, so I made 
 - **QC Model Maker** builds TF2 player models for all nine classes with the cosmetics you select. It decompiles the source models, writes the QC with material paths and Uber skins, and compiles the `.mdl` and its companion files.
 - **Downloader Writer** generates copy-ready download entries for materials, `.mdl` models, and `.mp3` or `.wav` sounds.
 
+## Screenshots
+
+### QC Model Maker
+
+![QC Model Maker showing Scout with a selected cosmetic and a completed build](docs/images/qc-model-maker.png)
+
+### Downloader Writer
+
+![Downloader Writer showing selected material, model, and sound files with the generated download entries](docs/images/downloader-writer.png)
+
 ## Credits
 
 QC Model Maker uses Crowbar Command Line 0.74 for decompilation. ZeqMacaw created Crowbar, Fay (UltraTechX) adapted it for the command line, and Fer3D published the 0.74 update. [Crowbar CLI 0.74 release](https://github.com/Fer3D/Crowbar-Command-Line-UPDATED/releases/tag/0.74)

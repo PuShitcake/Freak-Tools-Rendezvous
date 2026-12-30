@@ -28,7 +28,7 @@ internal sealed partial class MainForm
 
         var text = new TextBox
         {
-            Name = "downloaderText", AccessibleName = "Downloader entries",
+            Name = "downloaderText", AccessibleName = "Download entries",
             Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false,
             Font = new Font("Consolas", 10), BackColor = Color.White, ForeColor = Ink, Dock = DockStyle.Fill
         };
@@ -45,7 +45,7 @@ internal sealed partial class MainForm
         footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         footer.Controls.Add(status, 0, 0);
         footer.Controls.Add(Bar(copy), 1, 0);
-        result.Controls.Add(LabelFor("Downloader entries", 10, Ink, FontStyle.Bold), 0, 0);
+        result.Controls.Add(LabelFor("Download entries", 10, Ink, FontStyle.Bold), 0, 0);
         result.Controls.Add(text, 0, 1);
         result.Controls.Add(footer, 0, 2);
         source.Controls.Add(Bar(write), 0, 3);
@@ -62,19 +62,7 @@ internal sealed partial class MainForm
             copy.Enabled = text.TextLength > 0;
             status.Text = $"{pickers.Sum(picker => picker.Files.Items.Count)} entries written";
         };
-        copy.Click += (_, _) =>
-        {
-            if (text.TextLength == 0) return;
-            try
-            {
-                Clipboard.SetDataObject(text.Text, true, 5, 80);
-                status.Text = "Copied to clipboard";
-            }
-            catch (ExternalException)
-            {
-                status.Text = "Clipboard is busy. Try Copy again.";
-            }
-        };
+        copy.Click += (_, _) => CopyToClipboard(text.Text, status);
         SelectionChanged();
         return layout;
 
@@ -160,6 +148,20 @@ internal sealed partial class MainForm
             copy.Enabled = false;
             text.Clear();
             status.Text = count > 0 ? $"{count} files selected" : "";
+        }
+    }
+
+    private static void CopyToClipboard(string text, Label status)
+    {
+        if (text.Length == 0) return;
+        try
+        {
+            Clipboard.SetDataObject(text, true, 5, 80);
+            status.Text = "Copied to clipboard";
+        }
+        catch (ExternalException)
+        {
+            status.Text = "Clipboard is busy. Try Copy again.";
         }
     }
 }

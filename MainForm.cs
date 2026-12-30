@@ -11,17 +11,10 @@ internal sealed partial class MainForm : Form
     private static readonly Color Edge = Color.FromArgb(224, 218, 210);
     private readonly string workspace;
     private readonly Label gamePath = LabelFor("Looking for Team Fortress 2…", 9, Muted);
-    private readonly ComboBox player = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
-    private readonly TextBox search = new()
-    {
-        AccessibleName = "Search cosmetics", PlaceholderText = "Search name or item ID", Dock = DockStyle.Fill
-    };
-    private readonly CheckedListBox picks = new()
-    {
-        AccessibleName = "Cosmetics", CheckOnClick = true, Dock = DockStyle.Fill, IntegralHeight = false,
-        BorderStyle = BorderStyle.FixedSingle
-    };
-    private readonly Label pickedCount = LabelFor("", 9, Muted);
+    private readonly Label cfgGamePath = LabelFor("Looking for Team Fortress 2…", 9, Muted);
+    private readonly CosmeticPicker qcCosmetics = new(includeStyles: true) { Name = "qcCosmetics" };
+    private readonly CosmeticPicker cfgCosmetics = new(includeStyles: false) { Name = "cfgCosmetics" };
+    private readonly Control cfgResult;
     private readonly TextBox target = new()
     {
         AccessibleName = "Model path", Text = "freak_fortress_2/dummy/dummy.mdl", Dock = DockStyle.Fill
@@ -33,7 +26,7 @@ internal sealed partial class MainForm : Form
         Font = new Font("Consolas", 9), BackColor = Color.White, ForeColor = Ink
     };
     private readonly Button locate = ButtonFor("Browse TF2");
-    private readonly Button clear = ButtonFor("Clear selection");
+    private readonly Button locateCfg = ButtonFor("Browse TF2");
     private readonly CheckBox keepQc = new()
     {
         Text = "Keep QC files", Checked = true, AutoSize = true, Anchor = AnchorStyles.Left
@@ -47,9 +40,7 @@ internal sealed partial class MainForm : Form
     private readonly Button showOutput = ButtonFor("Open output");
     private readonly Button showProgress = ButtonFor("Open progress");
     private readonly Label status = LabelFor("", 9, Muted);
-    private readonly Dictionary<string, HashSet<int>> selected = new(StringComparer.OrdinalIgnoreCase);
     private Tf2? tf2;
-    private bool rebuildingList;
     private bool scanning;
     private CancellationTokenSource? activeBuild;
 
@@ -75,24 +66,51 @@ internal sealed partial class MainForm : Form
 
         var tabs = new TabControl { Name = "toolTabs", AccessibleName = "Tools", Dock = DockStyle.Fill, Margin = Padding.Empty };
         var modelTab = new TabPage("QC Model Maker") { BackColor = Surface, Padding = new Padding(10) };
-        var downloaderTab = new TabPage("Downloader Writer") { BackColor = Surface, Padding = new Padding(10) };
-        tabs.TabPages.AddRange([modelTab, downloaderTab]);
+        var cfgTab = new TabPage("CFG Model Maker") { BackColor = Surface, Padding = new Padding(10) };
+        var downloaderTab = new TabPage("CFG Download Writer") { BackColor = Surface, Padding = new Padding(10) };
+        tabs.TabPages.AddRange([modelTab, cfgTab, downloaderTab]);
         root.Controls.Add(tabs, 0, 1);
         downloaderTab.Controls.Add(CreateDownloaderWriter());
+        cfgResult = CreateCfgResult();
+        cfgTab.Controls.Add(CreateModelPage(cfgCosmetics, cfgResult, cfgGamePath, locateCfg));
+        modelTab.Controls.Add(CreateModelPage(qcCosmetics, CreateQcResult(), gamePath, locate));
 
+        target.TextChanged += (_, _) => UpdateControls();
+        build.Click += async (_, _) => await Build();
+        cancel.Click += (_, _) => { cancel.Enabled = false; activeBuild?.Cancel(); };
+        showOutput.Click += (_, _) => OpenOutput();
+        showProgress.Click += (_, _) => OpenFolder("progress");
+        Shown += async (_, _) => await LoadGame(null);
+        FormClosing += (_, e) =>
+        {
+            if (activeBuild == null) return;
+            e.Cancel = true;
+            activeBuild.Cancel();
+            status.Text = "Cancelling build…";
+        };
+        UpdateControls();
+    }
+
+    private Control CreateModelPage(Control picker, Control result, Label path, Button browse)
+    {
         var modelPage = Table(1, 2, Padding.Empty);
         modelPage.RowStyles.Add(new RowStyle(SizeType.Absolute, 54));
         modelPage.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        modelTab.Controls.Add(modelPage);
 
         var install = Table(2, 1, new Padding(12, 3, 10, 3));
         install.BackColor = Color.White;
         install.Margin = new Padding(0, 0, 0, 12);
         install.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         install.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        gamePath.AutoEllipsis = true;
-        install.Controls.Add(gamePath, 0, 0);
-        install.Controls.Add(locate, 1, 0);
+        path.AutoEllipsis = true;
+        install.Controls.Add(path, 0, 0);
+        install.Controls.Add(browse, 1, 0);
+        browse.Click += async (_, _) =>
+        {
+            using var dialog = new FolderBrowserDialog { Description = "Select the Team Fortress 2 folder" };
+            if (tf2 != null) dialog.SelectedPath = tf2.Root;
+            if (dialog.ShowDialog(this) == DialogResult.OK) await LoadGame(dialog.SelectedPath);
+        };
         modelPage.Controls.Add(install, 0, 0);
 
         var panes = Table(2, 1, Padding.Empty);
@@ -100,28 +118,13 @@ internal sealed partial class MainForm : Form
         panes.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
         modelPage.Controls.Add(panes, 0, 1);
 
-        var left = Table(1, 6, new Padding(15));
-        left.BackColor = Color.White;
-        left.Margin = new Padding(0, 0, 8, 0);
-        left.RowStyles.Add(new RowStyle(SizeType.Absolute, 23));
-        left.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-        left.RowStyles.Add(new RowStyle(SizeType.Absolute, 23));
-        left.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-        left.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-        left.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
-        left.Controls.Add(LabelFor("Player class", 10, Ink, FontStyle.Bold), 0, 0);
-        left.Controls.Add(player, 0, 1);
-        left.Controls.Add(LabelFor("Cosmetics", 10, Ink, FontStyle.Bold), 0, 2);
-        left.Controls.Add(search, 0, 3);
-        left.Controls.Add(picks, 0, 4);
-        var selectionBar = Table(2, 1, Padding.Empty);
-        selectionBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        selectionBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        selectionBar.Controls.Add(pickedCount, 0, 0);
-        selectionBar.Controls.Add(clear, 1, 0);
-        left.Controls.Add(selectionBar, 0, 5);
-        panes.Controls.Add(left, 0, 0);
+        panes.Controls.Add(picker, 0, 0);
+        panes.Controls.Add(result, 1, 0);
+        return modelPage;
+    }
 
+    private Control CreateQcResult()
+    {
         var right = Table(1, 8, new Padding(15));
         right.Margin = new Padding(8, 0, 0, 0);
         right.BackColor = Color.White;
@@ -146,52 +149,15 @@ internal sealed partial class MainForm : Form
         footer.Controls.Add(status, 0, 0);
         footer.Controls.Add(Bar(showProgress, showOutput), 1, 0);
         right.Controls.Add(footer, 0, 7);
-        panes.Controls.Add(right, 1, 0);
-
-        foreach (PlayerClass item in Tf2.Classes)
-        {
-            player.Items.Add(item);
-            selected.Add(item.Key, []);
-        }
-        player.SelectedIndex = 0;
-        player.SelectedIndexChanged += (_, _) => RefreshCosmetics();
-        search.TextChanged += (_, _) => RefreshCosmetics();
-        picks.ItemCheck += (_, e) =>
-        {
-            if (rebuildingList || picks.Items[e.Index] is not Cosmetic item) return;
-            if (e.NewValue == CheckState.Checked) Selected.Add(item.Id); else Selected.Remove(item.Id);
-            UpdateControls();
-        };
-        target.TextChanged += (_, _) => UpdateControls();
-        locate.Click += async (_, _) =>
-        {
-            using var dialog = new FolderBrowserDialog { Description = "Select the Team Fortress 2 folder" };
-            if (tf2 != null) dialog.SelectedPath = tf2.Root;
-            if (dialog.ShowDialog(this) == DialogResult.OK) await LoadGame(dialog.SelectedPath);
-        };
-        clear.Click += (_, _) => { Selected.Clear(); RefreshCosmetics(); };
-        build.Click += async (_, _) => await Build();
-        cancel.Click += (_, _) => { cancel.Enabled = false; activeBuild?.Cancel(); };
-        showOutput.Click += (_, _) => OpenOutput();
-        showProgress.Click += (_, _) => OpenFolder("progress");
-        Shown += async (_, _) => await LoadGame(null);
-        FormClosing += (_, e) =>
-        {
-            if (activeBuild == null) return;
-            e.Cancel = true;
-            activeBuild.Cancel();
-            status.Text = "Cancelling build…";
-        };
-        UpdateControls();
+        return right;
     }
 
-    private PlayerClass CurrentPlayer => (PlayerClass)player.SelectedItem!;
-    private HashSet<int> Selected => selected[CurrentPlayer.Key];
+    private void SetGamePath(string text) => gamePath.Text = cfgGamePath.Text = text;
 
     private async Task LoadGame(string? path)
     {
         scanning = true;
-        gamePath.Text = "Reading TF2 item catalog…";
+        SetGamePath("Reading TF2 item catalog…");
         UpdateControls();
         string appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string settings = Path.Combine(appData, Program.AppName, "tf2-path.txt");
@@ -207,65 +173,44 @@ internal sealed partial class MainForm : Form
             });
             if (IsDisposed) return;
             tf2 = loaded;
-            gamePath.Text = tf2?.Root ?? "Choose your Team Fortress 2 installation.";
+            IReadOnlyList<Cosmetic> allCosmetics = loaded == null ? [] : loaded.Catalog.Values.SelectMany(items => items)
+                .DistinctBy(item => item.Id).OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase)
+                .ThenBy(item => item.Id).ToList();
+            qcCosmetics.SetCatalog(loaded, allCosmetics);
+            cfgCosmetics.SetCatalog(loaded, allCosmetics);
+            SetGamePath(tf2?.Root ?? "Choose your Team Fortress 2 installation.");
             status.Text = tf2 == null ? "TF2 not found" : "Ready";
             if (path != null && tf2 != null)
             {
                 Directory.CreateDirectory(Path.GetDirectoryName(settings)!);
                 await File.WriteAllTextAsync(settings, tf2.Root);
             }
-            if (tf2 != null)
-                foreach (var (key, ids) in selected)
-                    ids.IntersectWith(tf2.Catalog[key].Select(item => item.Id));
         }
         catch (Exception error)
         {
             if (IsDisposed) return;
-            gamePath.Text = tf2?.Root ?? "Could not read the TF2 installation.";
+            SetGamePath(tf2?.Root ?? "Could not read the TF2 installation.");
             status.Text = "Catalog unavailable";
             log.AppendText(error.Message + Environment.NewLine);
         }
         finally
         {
             scanning = false;
-            if (!IsDisposed) RefreshCosmetics();
+            if (!IsDisposed) UpdateControls();
         }
-    }
-
-    private void RefreshCosmetics()
-    {
-        rebuildingList = true;
-        picks.BeginUpdate();
-        try
-        {
-            picks.Items.Clear();
-            string filter = search.Text.Trim();
-            if (tf2 != null)
-                foreach (var item in tf2.Catalog[CurrentPlayer.Key])
-                    if (item.Name.Contains(filter, StringComparison.CurrentCultureIgnoreCase) || item.Id.ToString() == filter)
-                        picks.Items.Add(item, Selected.Contains(item.Id));
-        }
-        finally
-        {
-            picks.EndUpdate();
-            rebuildingList = false;
-        }
-        UpdateControls();
     }
 
     private void UpdateControls()
     {
         bool ready = !scanning && activeBuild == null;
-        locate.Enabled = ready;
-        player.Enabled = ready;
-        search.Enabled = picks.Enabled = ready && tf2 != null;
-        clear.Enabled = ready && Selected.Count > 0;
+        locate.Enabled = locateCfg.Enabled = ready;
+        qcCosmetics.Enabled = ready;
+        cfgCosmetics.Enabled = cfgResult.Enabled = !scanning;
         target.Enabled = ready;
         keepQc.Enabled = exportMaterials.Enabled = ready;
         cancel.Enabled = activeBuild != null;
         showOutput.Enabled = Directory.Exists(Path.Combine(workspace, "output"));
         showProgress.Enabled = Directory.Exists(Path.Combine(workspace, "progress"));
-        pickedCount.Text = $"{Selected.Count} selected · {picks.Items.Count} shown";
         try
         {
             string path = ModelBuild.ModelPath(target.Text);
@@ -283,8 +228,11 @@ internal sealed partial class MainForm : Form
     {
         if (tf2 == null || activeBuild != null) return;
         var game = tf2;
-        var selection = CurrentPlayer;
-        var cosmetics = game.Catalog[selection.Key].Where(item => Selected.Contains(item.Id)).ToList();
+        var selection = qcCosmetics.CurrentPlayer;
+        var selected = qcCosmetics.Selected;
+        var cosmetics = game.Catalog[selection.Key].Where(item => selected.ContainsKey(item.Id))
+            .Select(item => selected[item.Id] is int style ? item.WithStyle(style) : item)
+            .ToList();
         string path = ModelBuild.ModelPath(target.Text);
         bool keepQcFiles = keepQc.Checked;
         bool includeMaterials = exportMaterials.Checked;

@@ -3,7 +3,8 @@
 I was too lazy to write the download section and do the rest by hand, so I made this tool for myself and archived it here.
 
 - **QC Model Maker** builds TF2 player models for all nine classes with the cosmetics you select. It decompiles the source models, writes the QC with material paths and Uber skins, and compiles the `.mdl` and its companion files.
-- **Downloader Writer** generates copy-ready download entries for materials, `.mdl` models, and `.mp3` or `.wav` sounds.
+- **CFG Model Maker** turns selected TF2 cosmetics into copy-ready `wearable` blocks for a boss config.
+- **CFG Download Writer** generates copy-ready download entries for materials, `.mdl` models, and `.mp3` or `.wav` sounds.
 
 ## Screenshots
 
@@ -11,9 +12,9 @@ I was too lazy to write the download section and do the rest by hand, so I made 
 
 ![QC Model Maker showing Scout with a selected cosmetic and a completed build](docs/images/qc-model-maker.png)
 
-### Downloader Writer
+### CFG Download Writer
 
-![Downloader Writer showing selected material, model, and sound files with the generated download entries](docs/images/downloader-writer.png)
+![CFG Download Writer showing selected material, model, and sound files with the generated download entries](docs/images/downloader-writer.png)
 
 ## Credits
 

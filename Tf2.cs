@@ -9,8 +9,19 @@ internal record PlayerClass(string Name, string Key, string File, params string[
     public override string ToString() => Name;
 }
 
+internal sealed record CosmeticStyle(int Number, string? Name, string Model, int? Red, int? Blue, Dictionary<string, int> Bodygroups)
+{
+    public override string ToString() => string.IsNullOrEmpty(Name) ? $"Style {Number + 1}" : $"Style {Number + 1} – {Name}";
+}
+
 internal record Cosmetic(int Id, string Name, string Model, int? Red, int? Blue, Dictionary<string, int> Bodygroups)
 {
+    public IReadOnlyList<CosmeticStyle> Styles { get; init; } = [];
+
+    public Cosmetic WithStyle(int number) => Styles.FirstOrDefault(style => style.Number == number) is { } style
+        ? this with { Name = $"{Name} ({style})", Model = style.Model, Red = style.Red, Blue = style.Blue, Bodygroups = style.Bodygroups }
+        : this;
+
     public override string ToString() => Name;
 }
 
@@ -90,8 +101,9 @@ internal sealed class Tf2
             if (!int.TryParse(key, out int id)) continue;
             var definition = new[] { item }.Concat(Inherited(item, prefabs, new HashSet<string>(StringComparer.OrdinalIgnoreCase))).ToArray();
             string? Field(string name) => definition.Select(node => node.Get(name)).FirstOrDefault(value => value != null);
-            if (Field("item_class") != "tf_wearable" || Field("item_slot") is not ("head" or "misc") ||
-                Field("hidden") == "1") continue;
+            string? itemClass = Field("item_class");
+            bool wearable = itemClass == "tf_wearable" || itemClass?.StartsWith("tf_wearable_", StringComparison.Ordinal) == true;
+            if (!wearable || Field("item_slot") is not ("head" or "misc") || Field("hidden") == "1") continue;
 
             string? token = Field("item_name")?.TrimStart('#');
             string name = (token is null ? null : translations?.Get(token)) ?? Field("name") ?? token ?? $"Item {id}";
@@ -101,8 +113,12 @@ internal sealed class Tf2
                 foreach (var (group, value) in node["visuals"]?["player_bodygroups"]?.Children ?? [])
                     if (int.TryParse(value.Value, out int variant)) groups[group] = variant;
             }
-            int? TeamSkin(string team) => int.TryParse(definition.Select(node => node[$"visuals_{team}"]?.Get("skin"))
-                .FirstOrDefault(value => value != null), out int skin) && skin >= 0 ? skin : null;
+            int? TeamSkin(string team) => SkinIndex(definition.Select(node => node[$"visuals_{team}"]?.Get("skin"))
+                .FirstOrDefault(value => value != null));
+            int? red = TeamSkin("red"), blue = TeamSkin("blu");
+            var styleDefinitions = definition.SelectMany(node => node["visuals"]?["styles"]?.Children ?? [])
+                .Where(pair => int.TryParse(pair.Key, out int number) && number >= 0)
+                .GroupBy(pair => int.Parse(pair.Key), pair => pair.Value).OrderBy(group => group.Key).ToArray();
 
             var usedBy = definition.Select(node => node["used_by_classes"]).FirstOrDefault(node => node != null);
             foreach (var player in Classes)
@@ -110,16 +126,54 @@ internal sealed class Tf2
                 if (usedBy != null && (usedBy.Get(player.Key) ?? usedBy.Get("all_class") ?? usedBy.Get("all")) is null or "0")
                     continue;
                 string? model = FindPlayerModel(definition, player);
-                if (model != null) byClass[player.Key].Add(new(id, name, model, TeamSkin("red"), TeamSkin("blu"), groups));
+                var styles = new List<CosmeticStyle>();
+                foreach (var style in styleDefinitions)
+                {
+                    string? styleModel = FindPlayerModel(style, player, isStyle: true) ?? model;
+                    if (styleModel == null) continue;
+
+                    string? StyleField(string field) => style.Select(node => node.Get(field)).FirstOrDefault(value => value != null);
+                    string? styleName = StyleField("name");
+                    if (styleName?.StartsWith('#') == true) styleName = translations?.Get(styleName[1..]);
+                    int? commonSkin = SkinIndex(StyleField("skin"));
+                    styles.Add(new(style.Key, styleName, styleModel, commonSkin ?? SkinIndex(StyleField("skin_red")) ?? 0,
+                        commonSkin ?? SkinIndex(StyleField("skin_blu")) ?? 0, StyleBodygroups(style, groups)));
+                }
+                if (model != null && styles.Count > 0 && styles[0].Number != 0)
+                    styles.Insert(0, new(0, null, model, red, blue, groups));
+
+                if (styles.FirstOrDefault() is { } first)
+                    byClass[player.Key].Add(new(id, name, first.Model, first.Red, first.Blue, first.Bodygroups) { Styles = styles });
+                else if (model != null)
+                    byClass[player.Key].Add(new(id, name, model, red, blue, groups));
             }
         }
         return byClass.ToDictionary(entry => entry.Key, entry => entry.Value
             .OrderBy(item => item.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(item => item.Id)
-            .DistinctBy(item => (item.Name, item.Model, item.Red, item.Blue, Groups: string.Join(',',
-                item.Bodygroups.OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
-                    .Select(group => $"{group.Key.ToLowerInvariant()}={group.Value}"))))
+            .DistinctBy(item => (item.Name, item.Model, item.Red, item.Blue, Groups: BodygroupSignature(item.Bodygroups),
+                Styles: string.Join('|', item.Styles.Select(style =>
+                    (style.Number, style.Name, style.Model, style.Red, style.Blue, BodygroupSignature(style.Bodygroups))))))
             .ToList());
     }
+
+    private static int? SkinIndex(string? value) => int.TryParse(value, out int skin) && skin >= 0 ? skin : null;
+
+    private static Dictionary<string, int> StyleBodygroups(IEnumerable<KeyValues> style, Dictionary<string, int> defaults)
+    {
+        var groups = new Dictionary<string, int>(defaults, defaults.Comparer);
+        foreach (var node in style.Reverse())
+        {
+            foreach (var (group, _) in node["additional_hidden_bodygroups"]?.Children ?? [])
+                groups[group] = 1;
+            foreach (var (group, value) in node["additional_forced_bodygroups"]?.Children ?? [])
+                if (int.TryParse(value.Value, out int variant)) groups[group] = variant;
+        }
+        return groups;
+    }
+
+    private static string BodygroupSignature(Dictionary<string, int> groups) => string.Join(',',
+        groups.OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(group => $"{group.Key.ToLowerInvariant()}={group.Value}"));
 
     private KeyValues? LoadNames()
     {
@@ -146,12 +200,13 @@ internal sealed class Tf2
         }
     }
 
-    private string? FindPlayerModel(KeyValues[] definition, PlayerClass player)
+    private string? FindPlayerModel(IEnumerable<KeyValues> definition, PlayerClass player, bool isStyle = false)
     {
         foreach (var node in definition)
         {
-            var perClass = node["model_player_per_class"];
-            if (perClass != null)
+            string? shared = ValidateModel(node.Get("model_player"));
+            if (isStyle && shared != null) return shared;
+            foreach (var perClass in new[] { node["model_player_per_class_red"], node["model_player_per_class"] }.OfType<KeyValues>())
             {
                 foreach (string suffix in player.ItemSuffixes.Prepend(player.Key).Distinct())
                     if (ValidateModel(perClass.Get(suffix)) is { } model) return model;
@@ -160,7 +215,7 @@ internal sealed class Tf2
                     foreach (string suffix in player.ItemSuffixes)
                         if (ValidateModel(basename.Replace("%s", suffix, StringComparison.Ordinal)) is { } model) return model;
             }
-            if (ValidateModel(node.Get("model_player")) is { } shared) return shared;
+            if (shared != null) return shared;
         }
         return null;
     }

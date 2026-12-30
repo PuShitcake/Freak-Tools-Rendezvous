@@ -86,7 +86,7 @@ internal sealed class ModelBuild(Tf2 tf2, string workspace, string decompiler, A
                 cosmeticMaterialFolders.AddRange(source.Qc.MaterialFolders);
                 var meshes = source.Qc.Meshes.Where(mesh => mesh.Variant == 0 && mesh.File.Length > 0)
                     .Select(mesh => new Smd(Path.Combine(source.Qc.Folder, mesh.File))).ToList();
-                if (meshes.Count == 0) throw new InvalidDataException($"{cosmetic.Name} has no visible meshes in its default style.");
+                if (meshes.Count == 0) throw new InvalidDataException($"{cosmetic.Name} has no visible meshes in the selected style.");
                 var aliases = AddMaterials(new(source, meshes, cosmetic.Red ?? 0, cosmetic.Blue ?? 1), false, materials, rows);
 
                 for (int index = 0; index < meshes.Count; index++)

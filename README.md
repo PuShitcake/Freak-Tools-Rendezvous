@@ -10,7 +10,11 @@ I was too lazy to write the download section and do the rest by hand, so I made 
 
 ### QC Model Maker
 
-![QC Model Maker showing Scout with a selected cosmetic and a completed build](docs/images/qc-model-maker.png)
+![QC Model Maker showing a selected Tin Pot style on Soldier and a completed build](docs/images/qc-model-maker.png)
+
+### CFG Model Maker
+
+![CFG Model Maker showing three selected Scout cosmetics and the generated wearable blocks](docs/images/cfg-model-maker.png)
 
 ### CFG Download Writer
 
